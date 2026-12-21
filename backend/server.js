@@ -532,6 +532,28 @@ async function retryCareerAdvice(message) {
     throw new Error("Career advice unavailable");
 }
 
+// Do not keep an HTTP stream waiting indefinitely on a stalled tool or model.
+async function* timedEvents(events, limitMs = 25000) {
+    const iterator = events[Symbol.asyncIterator]();
+    const deadline = Date.now() + limitMs;
+    let timer;
+    try {
+        while (Date.now() < deadline) {
+            const timeout = new Promise(resolve => {
+                timer = setTimeout(() => resolve({done: true}), deadline - Date.now());
+            });
+            const event = await Promise.race([iterator.next(), timeout]);
+            clearTimeout(timer);
+            if (event.done) return;
+            yield event.value;
+        }
+    } finally {
+        clearTimeout(timer);
+        // An outstanding provider call may settle after the HTTP fallback starts.
+        if (iterator.return) Promise.resolve(iterator.return()).catch(() => {});
+    }
+}
+
 app.post("/chat/stream", async(req, res) => {
     const {
         message,
@@ -589,11 +611,7 @@ app.post("/chat/stream", async(req, res) => {
         res.write(`data: ${JSON.stringify({ type: "progress", status: "Planning..." })}\n\n`);
 
         try {
-            for await (const event of runner.runAsync({
-                userId,
-                sessionId,
-                newMessage
-            })) {
+            for await (const event of timedEvents(runner.runAsync({userId, sessionId, newMessage}))) {
                 if (closed) break;
                 if (event.content?.parts?.some(p => p.functionCall && agents.includes(p.functionCall.name))) break;
                 if (event.errorCode) throw new Error("Agent unavailable");
