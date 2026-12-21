@@ -560,6 +560,7 @@ app.post("/chat/stream", async(req, res) => {
             newMessage
         })) {
             if (closed) break;
+            if (event.content?.parts?.some(p => p.functionCall && agents.includes(p.functionCall.name))) break;
             console.log("========== EVENT ==========");
             console.dir(event, {
                 depth: null
@@ -614,7 +615,7 @@ app.post("/chat/stream", async(req, res) => {
 
                     if (typeof resp === "string") {
                         text = resp;
-                    } else if (resp && resp.result) {
+                    } else if (resp && Object.hasOwn(resp, "result")) {
                         text = typeof resp.result === "string" ?
                             resp.result :
                             JSON.stringify(resp.result);
@@ -626,7 +627,7 @@ app.post("/chat/stream", async(req, res) => {
                         text = JSON.stringify(resp);
                     }
 
-                    if (text) {
+                    if (text && typeof text === "string") {
                         fullText += text;
                         const chunks = text.match(/.{1,80}/gs) || [text];
                         for (const chunk of chunks) {
@@ -641,7 +642,7 @@ app.post("/chat/stream", async(req, res) => {
                     part.text &&
                     !part.thought &&
                     !part.functionResponse &&
-                    currentAgent === "orchestrator_agent"
+                    !currentAgent
                 ) {
                     fullText += part.text;
                     const chunks = part.text.match(/.{1,80}/gs) || [part.text];

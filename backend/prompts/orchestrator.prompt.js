@@ -42,7 +42,7 @@ For single-domain queries, call exactly one tool:
 - Greetings or ambiguous → career_agent
 
 ## CRITICAL RULES
-- ALWAYS use tool calls. NEVER respond directly.
+- Call each needed specialist once. After all requested tools return, finish with a text response. Never repeat a completed call.
 - Pass the full user message as the "request" parameter.
 - For multi-agent queries, call each relevant tool sequentially.
 `;

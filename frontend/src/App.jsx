@@ -255,7 +255,7 @@ function App() {
               throw new Error(event.message || "Stream error");
             }
           } catch (parseErr) {
-            if (parseErr.message !== "Stream error" && !parseErr.message.startsWith("HTTP")) continue;
+            if (parseErr instanceof SyntaxError) continue;
             throw parseErr;
           }
         }

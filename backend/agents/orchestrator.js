@@ -52,7 +52,7 @@ const orchestratorAgent = new LlmAgent({
     generateContentConfig: {
         toolConfig: {
             functionCallingConfig: {
-                mode: "ANY"
+                mode: "AUTO"
             }
         }
     }
