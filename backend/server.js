@@ -499,6 +499,39 @@ app.post("/chat", async(req, res) => {
 // ============================================================
 // POST /chat/stream - SSE streaming endpoint (supports multi-agent)
 // ============================================================
+// A single direct response avoids replaying tools when an agent yields no text.
+async function retryCareerAdvice(message) {
+    const key = process.env.GOOGLE_API_KEY || process.env.GEMINI_API_KEY;
+    if (!key) throw new Error("Missing model configuration");
+    for (const model of ["gemini-3.5-flash-lite", "gemini-3.1-flash-lite"]) {
+        try {
+            const response = await fetch(
+                `https://generativelanguage.googleapis.com/v1beta/models/${model}:generateContent`,
+                {
+                    method: "POST",
+                    headers: {"Content-Type": "application/json", "x-goog-api-key": key},
+                    signal: AbortSignal.timeout(20000),
+                    body: JSON.stringify({
+                        systemInstruction: {parts: [{text: "Give concise career and interview guidance. You cannot access external tools. Never claim to have checked a profile or file."}]},
+                        contents: [{role: "user", parts: [{text: message}]}]
+                    })
+                });
+            if (!response.ok) {
+                console.warn("Career retry", model, response.status);
+                if (![404, 429, 500, 502, 503, 504].includes(response.status)) break;
+                continue;
+            }
+            const data = await response.json();
+            const parts = data.candidates?.[0]?.content?.parts || [];
+            const text = parts.filter(p => !p.thought).map(p => p.text || "").join("").trim();
+            if (text) return text;
+        } catch (err) {
+            console.warn("Career retry failed", err.name);
+        }
+    }
+    throw new Error("Career advice unavailable");
+}
+
 app.post("/chat/stream", async(req, res) => {
     const {
         message,
@@ -550,108 +583,94 @@ app.post("/chat/stream", async(req, res) => {
         const agents = []; // All agents that participated
         let currentAgent = null;
         let fullText = "";
+        let receivedToolText = false;
 
         // Send planning event
         res.write(`data: ${JSON.stringify({ type: "progress", status: "Planning..." })}\n\n`);
 
-        for await (const event of runner.runAsync({
-            userId,
-            sessionId,
-            newMessage
-        })) {
-            if (closed) break;
-            if (event.content?.parts?.some(p => p.functionCall && agents.includes(p.functionCall.name))) break;
-            console.log("========== EVENT ==========");
-            console.dir(event, {
-                depth: null
-            });
-            console.log("EVENT TYPE:", Object.keys(event));
-            console.dir(event, { depth: null });
-            console.log("===========================");
-
-            // Handle ADK yielded errors (e.g. 429 quota limits)
-            if (event.errorCode) {
-                console.error("[ADK RUNNER ERROR]", event.errorCode, event.errorMessage);
-                const quotaMsg = getQuotaErrorMessage(new Error(event.errorMessage));
-                const errorPayload = {
-                    type: "error",
-                    errorType: quotaMsg ? "QUOTA_EXCEEDED" : "PROCESSING_FAILED",
-                    message: quotaMsg || `AI Service Error: ${event.errorMessage}`,
-                };
-                res.write(`data: ${JSON.stringify(errorPayload)}\n\n`);
-                res.end();
-                return;
-            }
-
-            if (!event.content || !event.content.parts) continue;
-
-            for (const part of event.content.parts) {
-                console.log("HAS TEXT:", !!part.text);
-
-                console.log("HAS FUNCTION RESPONSE:", !!part.functionResponse);
-                console.log("PART:");
-                console.dir(part, { depth: null });
+        try {
+            for await (const event of runner.runAsync({
+                userId,
+                sessionId,
+                newMessage
+            })) {
                 if (closed) break;
+                if (event.content?.parts?.some(p => p.functionCall && agents.includes(p.functionCall.name))) break;
+                if (event.errorCode) throw new Error("Agent unavailable");
+                if (!event.content || !event.content.parts) continue;
 
-                // Track routing — detect when a new agent is called
-                if (part.functionCall) {
-                    const agentName = part.functionCall.name;
-                    if (agentName !== currentAgent) {
-                        currentAgent = agentName;
-                        if (!agents.includes(agentName)) {
-                            agents.push(agentName);
+                for (const part of event.content.parts) {
+                    if (closed) break;
+
+                    // Track routing — detect when a new agent is called
+                    if (part.functionCall) {
+                        const agentName = part.functionCall.name;
+                        if (agentName !== currentAgent) {
+                            currentAgent = agentName;
+                            if (!agents.includes(agentName)) {
+                                agents.push(agentName);
+                            }
+                            // Send agent event + progress
+                            const progressLabel = getAgentProgressLabel(agentName);
+                            res.write(`data: ${JSON.stringify({ type: "agent", agent: agentName, agents })}\n\n`);
+                            res.write(`data: ${JSON.stringify({ type: "progress", status: progressLabel })}\n\n`);
                         }
-                        // Send agent event + progress
-                        const progressLabel = getAgentProgressLabel(agentName);
-                        res.write(`data: ${JSON.stringify({ type: "agent", agent: agentName, agents })}\n\n`);
-                        res.write(`data: ${JSON.stringify({ type: "progress", status: progressLabel })}\n\n`);
-                    }
-                }
-
-                // Extract text from functionResponse
-                if (part.functionResponse) {
-                    const resp = part.functionResponse.response;
-                    let text = null;
-
-                    if (typeof resp === "string") {
-                        text = resp;
-                    } else if (resp && Object.hasOwn(resp, "result")) {
-                        text = typeof resp.result === "string" ?
-                            resp.result :
-                            JSON.stringify(resp.result);
-                    } else if (resp && resp.output) {
-                        text = resp.output;
-                    } else if (resp && resp.text) {
-                        text = resp.text;
-                    } else if (resp) {
-                        text = JSON.stringify(resp);
                     }
 
-                    if (text && typeof text === "string") {
-                        fullText += text;
-                        const chunks = text.match(/.{1,80}/gs) || [text];
+                    // Extract text from functionResponse
+                    if (part.functionResponse) {
+                        const resp = part.functionResponse.response;
+                        let text = null;
+
+                        if (typeof resp === "string") {
+                            text = resp;
+                        } else if (resp && Object.hasOwn(resp, "result")) {
+                            text = typeof resp.result === "string" ?
+                                resp.result :
+                                JSON.stringify(resp.result);
+                        } else if (resp && resp.output) {
+                            text = resp.output;
+                        } else if (resp && resp.text) {
+                            text = resp.text;
+
+                        }
+
+                        if (typeof text === "string" && text.trim() && text.trim() !== '{"result":""}') {
+                            receivedToolText = true;
+                            fullText += text;
+                            const chunks = text.match(/.{1,80}/gs) || [text];
+                            for (const chunk of chunks) {
+                                if (closed) break;
+                                res.write(`data: ${JSON.stringify({ type: "text", content: chunk })}\n\n`);
+                            }
+                        }
+                    }
+
+                    // Direct text from orchestrator
+                    if (
+                        part.text &&
+                        !part.thought &&
+                        !part.functionResponse &&
+                        !receivedToolText && !part.functionCall
+                    ) {
+                        fullText += part.text;
+                        const chunks = part.text.match(/.{1,80}/gs) || [part.text];
                         for (const chunk of chunks) {
                             if (closed) break;
                             res.write(`data: ${JSON.stringify({ type: "text", content: chunk })}\n\n`);
                         }
                     }
                 }
-
-                // Direct text from orchestrator
-                if (
-                    part.text &&
-                    !part.thought &&
-                    !part.functionResponse &&
-                    !currentAgent
-                ) {
-                    fullText += part.text;
-                    const chunks = part.text.match(/.{1,80}/gs) || [part.text];
-                    for (const chunk of chunks) {
-                        if (closed) break;
-                        res.write(`data: ${JSON.stringify({ type: "text", content: chunk })}\n\n`);
-                    }
-                }
             }
+        } catch (err) {
+            console.warn("Agent stream interrupted", err.name);
+        }
+        if (closed) return;
+        if (!fullText.trim()) {
+            res.write('data: {"type":"progress","status":"Retrying career advice..."}\n\n');
+            fullText = await retryCareerAdvice(enrichedMessage);
+            if (closed) return;
+            res.write(`data: ${JSON.stringify({type: "text", content: fullText})}\n\n`);
         }
 
         // Determine primary agent for session state update
@@ -665,7 +684,7 @@ app.post("/chat/stream", async(req, res) => {
         res.end();
 
     } catch (error) {
-        console.error("[STREAM ERROR]", error.message || error);
+        console.error("[STREAM ERROR]", error.name);
         const quotaMsg = getQuotaErrorMessage(error);
         const errorPayload = {
             type: "error",
