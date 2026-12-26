@@ -2,7 +2,11 @@
 
 [Open the live app](https://ai-career-mentor-multi-agent-career.vercel.app) · [Backend status](https://ai-career-mentor-multi-agent-career.onrender.com/)
 
-AI Career Mentor helps students explore roles, review a résumé and practise interviews. A Google ADK orchestrator routes prompts to career, résumé and interview specialists. The Express backend streams progress and responses to a React interface.
+Turn a career goal into a short plan for building skills, preparing for interviews and choosing a portfolio project.
+
+![AI Career Mentor — Career Coach suggests a three-step internship plan with a SQL project](docs/screenshots/ai-career-mentor.png)
+
+*Career Coach suggests a three-step internship plan with a SQL project. The local demo profile uses the live chat backend.*
 
 ## Technology stack
 
